@@ -1,4 +1,5 @@
 use std::sync::mpsc::Sender;
+use eframe::egui;
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -22,8 +23,13 @@ pub enum TrayMessage {
     Exit,
 }
 
+struct TrayContext {
+    tx: Sender<TrayMessage>,
+    ctx: egui::Context,
+}
+
 /// Run the tray icon event loop on the calling thread. Blocks until exit.
-pub fn run_tray(tx: Sender<TrayMessage>) {
+pub fn run_tray(tx: Sender<TrayMessage>, ctx: egui::Context) {
     // Register window class
     let hinstance = match unsafe { GetModuleHandleW(None) } {
         Ok(h) => h,
@@ -102,9 +108,13 @@ pub fn run_tray(tx: Sender<TrayMessage>) {
         return;
     }
 
-    // Store tx in GWLP_USERDATA so the wndproc can access it
+    // Store context in GWLP_USERDATA so the wndproc can access it
     unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(Box::new(tx)) as isize);
+        SetWindowLongPtrW(
+            hwnd,
+            GWLP_USERDATA,
+            Box::into_raw(Box::new(TrayContext { tx, ctx })) as isize,
+        );
     }
 
     // Message loop
@@ -128,9 +138,9 @@ pub fn run_tray(tx: Sender<TrayMessage>) {
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     }
 
-    // Free the sender box
+    // Free the context box
     unsafe {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Sender<TrayMessage>;
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayContext;
         if !ptr.is_null() {
             let _ = Box::from_raw(ptr);
         }
@@ -165,18 +175,20 @@ unsafe extern "system" fn wndproc(
                 let _ = DestroyMenu(menu);
             }
 
-            // Read the sender from user data
+            // Read the sender and ctx from user data
             unsafe {
                 let ptr =
-                    GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Sender<TrayMessage>;
+                    GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayContext;
                 if !ptr.is_null() {
-                    let tx = &*ptr;
+                    let tc = &*ptr;
                     match cmd.0 as u32 {
                         1 => {
-                            let _ = tx.send(TrayMessage::Show);
+                            let _ = tc.tx.send(TrayMessage::Show);
+                            tc.ctx.request_repaint();
                         }
                         2 => {
-                            let _ = tx.send(TrayMessage::Exit);
+                            let _ = tc.tx.send(TrayMessage::Exit);
+                            tc.ctx.request_repaint();
                         }
                         _ => {}
                     }
@@ -186,10 +198,11 @@ unsafe extern "system" fn wndproc(
             // Double-click: show window
             unsafe {
                 let ptr =
-                    GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Sender<TrayMessage>;
+                    GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayContext;
                 if !ptr.is_null() {
-                    let tx = &*ptr;
-                    let _ = tx.send(TrayMessage::Show);
+                    let tc = &*ptr;
+                    let _ = tc.tx.send(TrayMessage::Show);
+                    tc.ctx.request_repaint();
                 }
             }
         }

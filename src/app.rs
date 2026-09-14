@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Instant;
 
@@ -7,6 +9,7 @@ use egui::{Align, Color32, Layout, RichText, ViewportCommand};
 use egui::panel::{CentralPanel, Panel};
 
 use crate::config::{self, AppConfig, ToggleItem, WindowSettings};
+use crate::process;
 use crate::registry;
 use crate::startup;
 use crate::toggle::ToggleState;
@@ -22,6 +25,11 @@ enum Tab {
     Settings,
 }
 
+pub struct StatusUpdate {
+    pub target: String,
+    pub state: ToggleState,
+}
+
 pub struct ToggleApp {
     config: AppConfig,
     item_states: HashMap<String, ToggleState>,
@@ -34,8 +42,10 @@ pub struct ToggleApp {
     tray_rx: Receiver<TrayMessage>,
     toggle_result_rx: Receiver<(String, String, Result<(), String>)>,
     toggle_tx: Sender<(String, String, Result<(), String>)>,
+    status_rx: Receiver<StatusUpdate>,
+    poll_items: Arc<RwLock<Vec<ToggleItem>>>,
+    is_visible: Arc<AtomicBool>,
     target_input: String,
-    last_poll: Instant,
     toggle_in_progress: HashSet<String>,
     error_message: Option<(String, Instant)>,
     window_settings: WindowSettings,
@@ -44,18 +54,39 @@ pub struct ToggleApp {
     close_to_tray: bool,
     last_pos: Option<[f32; 2]>,
     pos_stable_since: Option<Instant>,
+    frames_rendered: u32,
+    was_hidden: bool,
 }
+
+#[cfg(target_os = "windows")]
+pub fn trim_working_set() {
+    unsafe {
+        use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn trim_working_set() {}
 
 impl ToggleApp {
     pub fn new(
         tray_rx: Receiver<TrayMessage>,
         toggle_result_rx: Receiver<(String, String, Result<(), String>)>,
         toggle_tx: Sender<(String, String, Result<(), String>)>,
+        status_rx: Receiver<StatusUpdate>,
+        poll_items: Arc<RwLock<Vec<ToggleItem>>>,
+        is_visible: Arc<AtomicBool>,
     ) -> Self {
         let config = config::load_config();
         let window_settings = config::load_window_settings();
         let ws = clamp_to_screen(window_settings);
         let startup_enabled = config.startup_enabled;
+
+        if let Ok(mut lock) = poll_items.write() {
+            *lock = config.items.clone();
+        }
 
         Self {
             config,
@@ -67,7 +98,9 @@ impl ToggleApp {
             kind_input: "service".into(),
             target_input: String::new(),
             tray_rx,
-            last_poll: Instant::now(),
+            status_rx,
+            poll_items,
+            is_visible,
             toggle_in_progress: HashSet::new(),
             error_message: None,
             window_settings: ws,
@@ -78,6 +111,14 @@ impl ToggleApp {
             close_to_tray: false,
             last_pos: None,
             pos_stable_since: None,
+            frames_rendered: 0,
+            was_hidden: false,
+        }
+    }
+
+    pub fn sync_poll_items(&self) {
+        if let Ok(mut lock) = self.poll_items.write() {
+            *lock = self.config.items.clone();
         }
     }
 }
@@ -108,6 +149,7 @@ impl eframe::App for ToggleApp {
             match msg {
                 TrayMessage::Show => {
                     self.show_window = true;
+                    self.is_visible.store(true, Ordering::Relaxed);
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
@@ -135,26 +177,57 @@ impl eframe::App for ToggleApp {
             }
         }
 
+        // Drain background status updates
+        while let Ok(update) = self.status_rx.try_recv() {
+            if !self.toggle_in_progress.contains(&update.target) {
+                self.transition_state(&update.target, update.state);
+            }
+        }
+
         // Hide window
         if !self.show_window {
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            if !self.was_hidden {
+                self.was_hidden = true;
+                self.is_visible.store(false, Ordering::Relaxed);
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                trim_working_set();
+            }
             return;
+        }
+
+        if self.was_hidden {
+            self.was_hidden = false;
+            self.is_visible.store(true, Ordering::Relaxed);
+        }
+
+        self.frames_rendered = self.frames_rendered.saturating_add(1);
+        if self.frames_rendered == 3 {
+            trim_working_set();
+        }
+
+        // Clean up expired transitions
+        self.prev_states.retain(|_, (_, start)| start.elapsed().as_secs_f32() < 0.3);
+
+        // Repaint only while color transition is animating
+        let is_animating = self.prev_states.values().any(|(_, start)| start.elapsed().as_secs_f32() < 0.3);
+        if is_animating {
+            ctx.request_repaint();
         }
 
         // Edge snap: track position, snap when stable
         if let Some(pos) = ctx.input(|i| i.viewport().outer_rect.map(|r| [r.min.x, r.min.y])) {
-            // Always persist latest position
             self.window_settings = WindowSettings {
                 x: pos[0] as i32,
                 y: pos[1] as i32,
             };
 
-            // Edge snap: snap when stable for 400ms
             if self.last_pos != Some(pos) {
                 self.last_pos = Some(pos);
                 self.pos_stable_since = Some(Instant::now());
+                ctx.request_repaint_after(std::time::Duration::from_millis(SNAP_DELAY_MS));
             } else if let Some(since) = self.pos_stable_since {
-                if since.elapsed().as_millis() > SNAP_DELAY_MS as u128 {
+                let elapsed = since.elapsed().as_millis() as u64;
+                if elapsed >= SNAP_DELAY_MS {
                     self.pos_stable_since = None;
                     let snapped = snap_to_edges(pos[0], pos[1]);
                     if snapped != pos {
@@ -162,33 +235,8 @@ impl eframe::App for ToggleApp {
                             egui::Pos2::new(snapped[0], snapped[1]),
                         ));
                     }
-                }
-            }
-        }
-
-        // Poll states every 2s
-        if self.last_poll.elapsed().as_secs_f64() > 2.0 {
-            self.last_poll = Instant::now();
-            for item in self.config.items.clone() {
-                if self.toggle_in_progress.contains(&item.target) {
-                    continue;
-                }
-                match registry::create_target(&item.kind, &item.target) {
-                    Ok(target) => match target.status() {
-                        Ok(state) => {
-                            self.transition_state(&item.target, state);
-                        }
-                        Err(e) => {
-                            self.transition_state(&item.target, ToggleState::Unknown);
-                            self.error_message =
-                                Some((format!("{}: {e}", item.name), Instant::now()));
-                        }
-                    },
-                    Err(e) => {
-                        self.transition_state(&item.target, ToggleState::Unknown);
-                        self.error_message =
-                            Some((format!("{}: {e}", item.name), Instant::now()));
-                    }
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(SNAP_DELAY_MS - elapsed));
                 }
             }
         }
@@ -253,7 +301,7 @@ impl eframe::App for ToggleApp {
     }
 
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         config::save_window_settings(&self.window_settings);
     }
 }
@@ -263,11 +311,18 @@ impl eframe::App for ToggleApp {
 impl ToggleApp {
     /// Record a state change for smooth animation.
     fn transition_state(&mut self, target: &str, new_state: ToggleState) {
-        let old = self.item_states.get(target).copied().unwrap_or(new_state);
-        self.item_states.insert(target.to_owned(), new_state);
-        if old != new_state {
-            self.prev_states
-                .insert(target.to_owned(), (old, Instant::now()));
+        match self.item_states.get_mut(target) {
+            Some(curr) => {
+                if *curr != new_state {
+                    let old = *curr;
+                    *curr = new_state;
+                    self.prev_states
+                        .insert(target.to_owned(), (old, Instant::now()));
+                }
+            }
+            None => {
+                self.item_states.insert(target.to_owned(), new_state);
+            }
         }
     }
 
@@ -359,31 +414,37 @@ impl ToggleApp {
 
         ui.horizontal(|ui| {
             if ui.small_button("Start All").clicked() {
+                let ctx = ui.ctx().clone();
                 for item in &self.config.items {
                     if self.item_states.get(&item.target) != Some(&ToggleState::On) {
                         self.toggle_in_progress.insert(item.target.clone());
                         let tx = toggle_tx.clone();
                         let target = item.target.clone();
                         let kind = item.kind.clone();
+                        let ctx_clone = ctx.clone();
                         thread::spawn(move || {
                             let result = registry::create_target(&kind, &target)
                                 .and_then(|t| t.enable());
                             let _ = tx.send((target, kind, result));
+                            ctx_clone.request_repaint();
                         });
                     }
                 }
             }
             if ui.small_button("Stop All").clicked() {
+                let ctx = ui.ctx().clone();
                 for item in &self.config.items {
                     if self.item_states.get(&item.target) == Some(&ToggleState::On) {
                         self.toggle_in_progress.insert(item.target.clone());
                         let tx = toggle_tx.clone();
                         let target = item.target.clone();
                         let kind = item.kind.clone();
+                        let ctx_clone = ctx.clone();
                         thread::spawn(move || {
                             let result = registry::create_target(&kind, &target)
                                 .and_then(|t| t.disable());
                             let _ = tx.send((target, kind, result));
+                            ctx_clone.request_repaint();
                         });
                     }
                 }
@@ -393,8 +454,15 @@ impl ToggleApp {
         ui.separator();
         ui.add_space(4.0);
 
+        enum MainAction {
+            Toggle { target: String, kind: String, is_on: bool },
+            Edit(usize),
+            Remove(usize),
+        }
+        let mut action: Option<MainAction> = None;
+
         // Items
-        for item in self.config.items.clone() {
+        for (idx, item) in self.config.items.iter().enumerate() {
             let state = self
                 .item_states
                 .get(&item.target)
@@ -407,8 +475,14 @@ impl ToggleApp {
                     let dot = self.dot_color(&item.target, ToggleState::Unknown);
                     ui.colored_label(dot, "\u{25CF}");
                     ui.label(&item.name);
+                    let kind_badge = match item.kind.as_str() {
+                        "service" => "[service]",
+                        "process" => "[process]",
+                        "network" => "[network]",
+                        _ => &item.kind,
+                    };
                     ui.label(
-                        RichText::new(format!("[{}]", item.kind))
+                        RichText::new(kind_badge)
                             .color(Color32::from_rgb(120, 120, 120))
                             .size(11.0),
                     );
@@ -419,28 +493,14 @@ impl ToggleApp {
                         } else {
                             let is_on = state == ToggleState::On;
                             let pill_text = if is_on { " ON " } else { "OFF" };
-                            let _pill_color = if is_on {
-                                Color32::from_rgb(60, 160, 60)
-                            } else {
-                                Color32::from_rgb(160, 60, 60)
-                            };
                             if ui
                                 .small_button(RichText::new(pill_text).color(Color32::WHITE))
                                 .clicked()
                             {
-                                let target = item.target.clone();
-                                let kind = item.kind.clone();
-                                self.toggle_in_progress.insert(target.clone());
-                                let tx = toggle_tx.clone();
-                                thread::spawn(move || {
-                                    let result = if is_on {
-                                        registry::create_target(&kind, &target)
-                                            .and_then(|t| t.disable())
-                                    } else {
-                                        registry::create_target(&kind, &target)
-                                            .and_then(|t| t.enable())
-                                    };
-                                    let _ = tx.send((target, kind, result));
+                                action = Some(MainAction::Toggle {
+                                    target: item.target.clone(),
+                                    kind: item.kind.clone(),
+                                    is_on,
                                 });
                             }
                         }
@@ -451,30 +511,51 @@ impl ToggleApp {
             // Right-click context menu for inline editing
             row_response.context_menu(|ui| {
                 if ui.button(icon("\u{E3B4}")).on_hover_text("Edit").clicked() {
-                    self.name_input = item.name.clone();
-                    self.kind_input = item.kind.clone();
-                    self.target_input = item.target.clone();
-                    self.editing_index = self
-                        .config
-                        .items
-                        .iter()
-                        .position(|x| x.target == item.target);
-                    self.tab = Tab::Settings;
+                    action = Some(MainAction::Edit(idx));
                 }
                 if ui.button(icon("\u{E4F6}")).on_hover_text("Remove").clicked() {
-                    if let Some(idx) = self
-                        .config
-                        .items
-                        .iter()
-                        .position(|x| x.target == item.target)
-                    {
-                        self.config.items.remove(idx);
-                        config::save_config(&self.config);
-                    }
+                    action = Some(MainAction::Remove(idx));
                 }
             });
 
             ui.add_space(2.0);
+        }
+
+        if let Some(act) = action {
+            match act {
+                MainAction::Toggle { target, kind, is_on } => {
+                    self.toggle_in_progress.insert(target.clone());
+                    let tx = toggle_tx;
+                    let ctx = ui.ctx().clone();
+                    thread::spawn(move || {
+                        let result = if is_on {
+                            registry::create_target(&kind, &target)
+                                .and_then(|t| t.disable())
+                        } else {
+                            registry::create_target(&kind, &target)
+                                .and_then(|t| t.enable())
+                        };
+                        let _ = tx.send((target, kind, result));
+                        ctx.request_repaint();
+                    });
+                }
+                MainAction::Edit(idx) => {
+                    if let Some(item) = self.config.items.get(idx) {
+                        self.name_input = item.name.clone();
+                        self.kind_input = item.kind.clone();
+                        self.target_input = item.target.clone();
+                        self.editing_index = Some(idx);
+                        self.tab = Tab::Settings;
+                    }
+                }
+                MainAction::Remove(idx) => {
+                    if idx < self.config.items.len() {
+                        self.config.items.remove(idx);
+                        config::save_config(&self.config);
+                        self.sync_poll_items();
+                    }
+                }
+            }
         }
     }
 }
@@ -483,158 +564,225 @@ impl ToggleApp {
 
 impl ToggleApp {
     fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .button(icon("\u{E058}"))
-                    .on_hover_text("Back")
-                    .clicked()
-                {
-                    self.tab = Tab::Main;
-                }
-            });
-        });
-        ui.separator();
-        ui.add_space(4.0);
-
-        // --- General ---
-        ui.label(RichText::new("General").size(13.0).strong());
-        ui.add_space(4.0);
-
-        let mut checked = self.startup_enabled;
-        if ui
-            .checkbox(&mut checked, "Start at Windows startup")
-            .changed()
-        {
-            self.startup_enabled = checked;
-            self.config.startup_enabled = checked;
-            config::save_config(&self.config);
-            if checked {
-                if let Err(e) = startup::enable() {
-                    self.startup_enabled = false;
-                    self.config.startup_enabled = false;
-                    config::save_config(&self.config);
-                    self.error_message = Some((e, Instant::now()));
-                }
-            } else if let Err(e) = startup::disable() {
-                self.error_message = Some((e, Instant::now()));
-            }
-        }
-
-        let mut ctt = self.close_to_tray;
-        if ui
-            .checkbox(&mut ctt, "Close to tray instead of quit")
-            .changed()
-        {
-            self.close_to_tray = ctt;
-        }
-
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(4.0);
-
-        // --- Add / Edit item ---
-        ui.label(RichText::new("Toggle Item").size(13.0).strong());
-        ui.add_space(4.0);
-
-        ui.horizontal(|ui| {
-            ui.label("Name:");
-            ui.text_edit_singleline(&mut self.name_input);
-        });
-        ui.horizontal(|ui| {
-            ui.label("Kind:");
-            egui::ComboBox::from_id_salt("kind_combo")
-                .selected_text(&self.kind_input)
-                .show_ui(ui, |ui| {
-                    for kind in registry::available_kinds() {
-                        if ui
-                            .selectable_label(self.kind_input == *kind, *kind)
-                            .clicked()
-                        {
-                            self.kind_input = kind.to_string();
-                        }
-                    }
-                });
-            if ui.small_button("\u{2026}").on_hover_text("Browse...").clicked() {
-                match self.kind_input.as_str() {
-                    "service" => { let _ = std::process::Command::new("cmd").args(["/c", "start", "services.msc"]).spawn(); }
-                    "process" => { let _ = std::process::Command::new("taskmgr.exe").spawn(); }
-                    "network" => { let _ = std::process::Command::new("cmd").args(["/c", "start", "ncpa.cpl"]).spawn(); }
-                    _ => {}
-                }
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Target:");
-            ui.text_edit_singleline(&mut self.target_input);
-        });
-        ui.add_space(4.0);
-
-        if self.editing_index.is_some() {
-            if ui.button("Update").clicked() {
-                if !self.name_input.is_empty() && !self.target_input.is_empty() {
-                    if let Some(idx) = self.editing_index {
-                        self.config.items[idx] = ToggleItem {
-                            name: self.name_input.clone(),
-                            kind: self.kind_input.clone(),
-                            target: self.target_input.clone(),
-                        };
-                        config::save_config(&self.config);
-                        self.clear_form();
-                    }
-                }
-            }
-        } else if ui.button("Add").clicked() {
-            if !self.name_input.is_empty() && !self.target_input.is_empty() {
-                self.config.items.push(ToggleItem {
-                    name: self.name_input.clone(),
-                    kind: self.kind_input.clone(),
-                    target: self.target_input.clone(),
-                });
-                config::save_config(&self.config);
-                self.clear_form();
-            }
-        }
-
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(4.0);
-        ui.label(RichText::new("Current Items").size(13.0).strong());
-
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let items = self.config.items.clone();
-            for (idx, item) in items.iter().enumerate() {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(&item.name);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .small_button(icon("\u{E4F6}"))
-                            .on_hover_text("Remove")
+                            .button(icon("\u{E058}"))
+                            .on_hover_text("Back")
                             .clicked()
                         {
-                            self.config.items.remove(idx);
-                            config::save_config(&self.config);
-                            if self.editing_index == Some(idx) {
-                                self.clear_form();
-                            }
-                        }
-                        if ui
-                            .small_button(icon("\u{E3B4}"))
-                            .on_hover_text("Edit")
-                            .clicked()
-                        {
-                            self.name_input = item.name.clone();
-                            self.kind_input = item.kind.clone();
-                            self.target_input = item.target.clone();
-                            self.editing_index = Some(idx);
+                            self.tab = Tab::Main;
                         }
                     });
                 });
-                ui.add_space(2.0);
-            }
-        });
-        });
+                ui.separator();
+                ui.add_space(4.0);
+
+                // --- General ---
+                ui.label(RichText::new("General").size(13.0).strong());
+                ui.add_space(4.0);
+
+                let mut checked = self.startup_enabled;
+                if ui
+                    .checkbox(&mut checked, "Start at Windows startup")
+                    .changed()
+                {
+                    self.startup_enabled = checked;
+                    self.config.startup_enabled = checked;
+                    config::save_config(&self.config);
+                    if checked {
+                        if let Err(e) = startup::enable() {
+                            self.startup_enabled = false;
+                            self.config.startup_enabled = false;
+                            config::save_config(&self.config);
+                            self.error_message = Some((e, Instant::now()));
+                        }
+                    } else if let Err(e) = startup::disable() {
+                        self.error_message = Some((e, Instant::now()));
+                    }
+                }
+
+                let mut ctt = self.close_to_tray;
+                if ui
+                    .checkbox(&mut ctt, "Close to tray instead of quit")
+                    .changed()
+                {
+                    self.close_to_tray = ctt;
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // --- Add / Edit item ---
+                ui.label(RichText::new("Toggle Item").size(13.0).strong());
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    ui.label("Name:");
+                    let edit_width = ui.available_width().max(40.0);
+                    ui.add_sized(
+                        [edit_width, ui.spacing().interact_size.y],
+                        egui::TextEdit::singleline(&mut self.name_input).clip_text(true),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Kind:");
+                    egui::ComboBox::from_id_salt("kind_combo")
+                        .selected_text(&self.kind_input)
+                        .show_ui(ui, |ui| {
+                            for kind in registry::available_kinds() {
+                                if ui
+                                    .selectable_label(self.kind_input == *kind, *kind)
+                                    .clicked()
+                                {
+                                    self.kind_input = kind.to_string();
+                                }
+                            }
+                        });
+                    if ui.small_button("\u{2026}").on_hover_text("Browse...").clicked() {
+                        match self.kind_input.as_str() {
+                            "service" => {
+                                let _ = std::process::Command::new("cmd")
+                                    .args(["/c", "start", "services.msc"])
+                                    .spawn();
+                            }
+                            "process" => {
+                                if let Some(path) = process::browse_executable() {
+                                    if self.name_input.is_empty() {
+                                        if let Some(stem) = std::path::Path::new(&path)
+                                            .file_stem()
+                                            .and_then(|s| s.to_str())
+                                        {
+                                            self.name_input = stem.to_string();
+                                        }
+                                    }
+                                    self.target_input = path;
+                                }
+                            }
+                            "network" => {
+                                let _ = std::process::Command::new("cmd")
+                                    .args(["/c", "start", "ncpa.cpl"])
+                                    .spawn();
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Target:");
+                    let browse_width = if self.kind_input == "process" {
+                        ui.spacing().interact_size.x.max(24.0) + ui.spacing().item_spacing.x
+                    } else {
+                        0.0
+                    };
+                    let edit_width = (ui.available_width() - browse_width).max(40.0);
+                    ui.add_sized(
+                        [edit_width, ui.spacing().interact_size.y],
+                        egui::TextEdit::singleline(&mut self.target_input).clip_text(true),
+                    );
+                    if self.kind_input == "process" {
+                        if ui.small_button("\u{2026}").on_hover_text("Browse executable...").clicked() {
+                            if let Some(path) = process::browse_executable() {
+                                if self.name_input.is_empty() {
+                                    if let Some(stem) = std::path::Path::new(&path)
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                    {
+                                        self.name_input = stem.to_string();
+                                    }
+                                }
+                                self.target_input = path;
+                            }
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+
+                if self.editing_index.is_some() {
+                    if ui.button("Update").clicked() {
+                        if !self.name_input.is_empty() && !self.target_input.is_empty() {
+                            if let Some(idx) = self.editing_index {
+                                self.config.items[idx] = ToggleItem {
+                                    name: self.name_input.clone(),
+                                    kind: self.kind_input.clone(),
+                                    target: self.target_input.clone(),
+                                };
+                                config::save_config(&self.config);
+                                self.sync_poll_items();
+                                self.clear_form();
+                            }
+                        }
+                    }
+                } else if ui.button("Add").clicked() {
+                    if !self.name_input.is_empty() && !self.target_input.is_empty() {
+                        self.config.items.push(ToggleItem {
+                            name: self.name_input.clone(),
+                            kind: self.kind_input.clone(),
+                            target: self.target_input.clone(),
+                        });
+                        config::save_config(&self.config);
+                        self.sync_poll_items();
+                        self.clear_form();
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.label(RichText::new("Current Items").size(13.0).strong());
+                ui.add_space(4.0);
+
+                let mut remove_idx = None;
+                let mut edit_idx = None;
+                for (idx, item) in self.config.items.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .small_button(icon("\u{E4F6}"))
+                                .on_hover_text("Remove")
+                                .clicked()
+                            {
+                                remove_idx = Some(idx);
+                            }
+                            if ui
+                                .small_button(icon("\u{E3B4}"))
+                                .on_hover_text("Edit")
+                                .clicked()
+                            {
+                                edit_idx = Some(idx);
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(egui::Label::new(&item.name).truncate());
+                            });
+                        });
+                    });
+                    ui.add_space(2.0);
+                }
+
+                if let Some(idx) = remove_idx {
+                    if idx < self.config.items.len() {
+                        self.config.items.remove(idx);
+                        config::save_config(&self.config);
+                        self.sync_poll_items();
+                        if self.editing_index == Some(idx) {
+                            self.clear_form();
+                        }
+                    }
+                }
+
+                if let Some(idx) = edit_idx {
+                    if let Some(item) = self.config.items.get(idx) {
+                        self.name_input = item.name.clone();
+                        self.kind_input = item.kind.clone();
+                        self.target_input = item.target.clone();
+                        self.editing_index = Some(idx);
+                    }
+                }
+            });
     }
 
     fn clear_form(&mut self) {
