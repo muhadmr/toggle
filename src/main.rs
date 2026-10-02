@@ -51,6 +51,11 @@ fn main() {
             .with_inner_size([280.0, 400.0])
             .with_min_inner_size([260.0, 200.0])
             .with_position([ws.x as f32, ws.y as f32])
+            .with_icon(egui::IconData {
+                rgba: include_bytes!("../assets/icon_32.rgba").to_vec(),
+                width: 32,
+                height: 32,
+            })
             .with_resizable(true),
         ..Default::default()
     };

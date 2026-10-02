@@ -87,8 +87,16 @@ pub fn run_tray(tx: Sender<TrayMessage>, ctx: egui::Context) {
         ..Default::default()
     };
 
-    // Load the application icon
-    match unsafe { LoadIconW(None, IDI_APPLICATION) } {
+    // Load the application icon from embedded resource, fallback to generic
+    let hicon = unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::HINSTANCE;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        let hinstance = GetModuleHandleW(None).ok().map(|h| HINSTANCE(h.0));
+        LoadIconW(hinstance, PCWSTR(1 as *const u16))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+    };
+    match hicon {
         Ok(icon) => nid.hIcon = icon,
         Err(e) => {
             eprintln!("Tray: LoadIconW failed: {e}");
