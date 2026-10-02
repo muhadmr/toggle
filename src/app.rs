@@ -125,17 +125,30 @@ impl ToggleApp {
 
 fn clamp_to_screen(ws: WindowSettings) -> WindowSettings {
     #[cfg(target_os = "windows")]
-    {
-        unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-            let screen_w = GetSystemMetrics(SM_CXSCREEN) as i32;
-            let screen_h = GetSystemMetrics(SM_CYSCREEN) as i32;
-            let x = ws.x.clamp(0, (screen_w - 280).max(0));
-            let y = ws.y.clamp(0, (screen_h - 400).max(0));
-            WindowSettings { x, y }
+    unsafe {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        };
+
+        let pt = POINT { x: ws.x, y: ws.y };
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let work = mi.rcWork;
+            let max_x = (work.right - 280).max(work.left);
+            let max_y = (work.bottom - 400).max(work.top);
+            let x = ws.x.clamp(work.left, max_x);
+            let y = ws.y.clamp(work.top, max_y);
+            return WindowSettings { x, y };
         }
     }
     #[cfg(not(target_os = "windows"))]
+    let _ = ws;
     ws
 }
 
@@ -150,6 +163,11 @@ impl eframe::App for ToggleApp {
                 TrayMessage::Show => {
                     self.show_window = true;
                     self.is_visible.store(true, Ordering::Relaxed);
+                    self.window_settings = clamp_to_screen(self.window_settings);
+                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(
+                        self.window_settings.x as f32,
+                        self.window_settings.y as f32,
+                    )));
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
@@ -260,37 +278,49 @@ impl eframe::App for ToggleApp {
         Panel::top("title_bar")
             .show_separator_line(true)
             .show(ui, |ui| {
+                let bar_rect = ui.available_rect_before_wrap();
                 let bar_w = ui.available_width();
                 let btn_w = 28.0;
                 let label_w = 50.0;
                 let pad = ((bar_w - label_w - btn_w) / 2.0).max(0.0);
 
+                let mut quit_clicked = false;
+
                 ui.horizontal(|ui| {
                     ui.add_space(pad);
-                    let label = ui.add(
+                    ui.add(
                         egui::Label::new(
                             RichText::new("Toggle")
                                 .size(13.0)
                                 .color(Color32::from_rgb(160, 160, 160)),
-                        )
-                        .sense(egui::Sense::drag()),
+                        ),
                     );
-                    if label.drag_started() {
-                        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-                    }
                     ui.add_space(pad);
                     if ui
                         .small_button(icon("\u{E4F6}"))
                         .on_hover_text("Quit")
                         .clicked()
                     {
-                        if self.close_to_tray {
-                            self.show_window = false;
-                        } else {
-                            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-                        }
+                        quit_clicked = true;
                     }
                 });
+
+                if quit_clicked {
+                    if self.close_to_tray {
+                        self.show_window = false;
+                    } else {
+                        ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                    }
+                }
+
+                let drag_rect = egui::Rect::from_min_max(
+                    bar_rect.min,
+                    egui::pos2(bar_rect.max.x - btn_w, bar_rect.max.y),
+                );
+                let bar_resp = ui.interact(drag_rect, ui.id().with("title_drag"), egui::Sense::drag());
+                if bar_resp.drag_started_by(egui::PointerButton::Primary) {
+                    ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+                }
             });
 
         // Main content
@@ -361,26 +391,48 @@ fn lerp(a: u8, b: u8, t: f32) -> u8 {
 fn snap_to_edges(x: f32, y: f32) -> [f32; 2] {
     #[cfg(target_os = "windows")]
     unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-        let sw = GetSystemMetrics(SM_CXSCREEN) as f32;
-        let sh = GetSystemMetrics(SM_CYSCREEN) as f32;
-        let sx = if x < SNAP_MARGIN {
-            0.0
-        } else if (sw - x) < SNAP_MARGIN + 280.0 {
-            (sw - 280.0).max(0.0)
-        } else {
-            x
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
         };
-        let sy = if y < SNAP_MARGIN {
-            0.0
-        } else if (sh - y) < SNAP_MARGIN + 50.0 {
-            (sh - 50.0).max(0.0)
-        } else {
-            y
+
+        let pt = POINT {
+            x: x as i32,
+            y: y as i32,
         };
-        return [sx, sy];
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let left = mi.rcWork.left as f32;
+            let top = mi.rcWork.top as f32;
+            let right = mi.rcWork.right as f32;
+            let bottom = mi.rcWork.bottom as f32;
+
+            let sx = if (x - left).abs() < SNAP_MARGIN {
+                left
+            } else if (right - (x + 280.0)).abs() < SNAP_MARGIN {
+                (right - 280.0).max(left)
+            } else {
+                x
+            };
+
+            let sy = if (y - top).abs() < SNAP_MARGIN {
+                top
+            } else if (bottom - (y + 50.0)).abs() < SNAP_MARGIN {
+                (bottom - 50.0).max(top)
+            } else {
+                y
+            };
+
+            return [sx, sy];
+        }
     }
     #[cfg(not(target_os = "windows"))]
+    let _ = (x, y);
     [x, y]
 }
 
