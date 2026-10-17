@@ -116,6 +116,14 @@ impl ToggleApp {
         }
     }
 
+    pub fn theme(&self) -> config::ThemeMode {
+        self.config.theme
+    }
+
+    pub fn apply_theme(ctx: &egui::Context, theme: config::ThemeMode) {
+        ctx.set_theme(theme.to_egui());
+    }
+
     pub fn sync_poll_items(&self) {
         if let Ok(mut lock) = self.poll_items.write() {
             *lock = self.config.items.clone();
@@ -266,16 +274,34 @@ impl eframe::App for ToggleApp {
             if ts.elapsed().as_secs() >= 4 {
                 self.error_message = None;
             } else {
+                let error_color = if ui.visuals().dark_mode {
+                    Color32::from_rgb(255, 90, 90)
+                } else {
+                    Color32::from_rgb(210, 30, 30)
+                };
                 Panel::bottom("error_banner")
                     .show_separator_line(false)
                     .show(ui, |ui| {
-                        ui.colored_label(Color32::from_rgb(255, 80, 80), msg);
+                        ui.colored_label(error_color, msg);
                     });
             }
         }
 
+        let is_dark = ui.visuals().dark_mode;
+        let title_bg = if is_dark {
+            Color32::from_rgb(38, 44, 60)
+        } else {
+            Color32::from_rgb(228, 234, 246)
+        };
+        let title_fg = if is_dark {
+            Color32::from_rgb(220, 225, 235)
+        } else {
+            Color32::from_rgb(30, 35, 45)
+        };
+
         // Title bar — drag handle
         Panel::top("title_bar")
+            .frame(egui::Frame::side_top_panel(&ui.style()).fill(title_bg))
             .show_separator_line(true)
             .show(ui, |ui| {
                 let bar_rect = ui.available_rect_before_wrap();
@@ -283,7 +309,6 @@ impl eframe::App for ToggleApp {
                 let btn_w = 28.0;
                 let label_w = 50.0;
                 let pad = ((bar_w - label_w - btn_w) / 2.0).max(0.0);
-
                 let mut quit_clicked = false;
 
                 ui.horizontal(|ui| {
@@ -292,7 +317,7 @@ impl eframe::App for ToggleApp {
                         egui::Label::new(
                             RichText::new("Toggle")
                                 .size(13.0)
-                                .color(Color32::from_rgb(160, 160, 160)),
+                                .color(title_fg),
                         ),
                     );
                     ui.add_space(pad);
@@ -459,6 +484,19 @@ impl ToggleApp {
                     self.target_input.clear();
                     self.editing_index = None;
                 }
+                let is_dark = ui.visuals().dark_mode;
+                let theme_icon = if is_dark { "\u{E4B8}" } else { "\u{E35E}" };
+                let theme_hover = if is_dark { "Switch to light theme" } else { "Switch to dark theme" };
+                if ui.button(icon(theme_icon)).on_hover_text(theme_hover).clicked() {
+                    let next_theme = if is_dark {
+                        config::ThemeMode::Light
+                    } else {
+                        config::ThemeMode::Dark
+                    };
+                    self.config.theme = next_theme;
+                    config::save_config(&self.config);
+                    Self::apply_theme(ui.ctx(), next_theme);
+                }
             });
         });
 
@@ -535,7 +573,7 @@ impl ToggleApp {
                     };
                     ui.label(
                         RichText::new(kind_badge)
-                            .color(Color32::from_rgb(120, 120, 120))
+                            .color(ui.visuals().weak_text_color())
                             .size(11.0),
                     );
 
@@ -546,7 +584,7 @@ impl ToggleApp {
                             let is_on = state == ToggleState::On;
                             let pill_text = if is_on { " ON " } else { "OFF" };
                             if ui
-                                .small_button(RichText::new(pill_text).color(Color32::WHITE))
+                                .small_button(RichText::new(pill_text).color(ui.visuals().text_color()))
                                 .clicked()
                             {
                                 action = Some(MainAction::Toggle {
@@ -665,6 +703,31 @@ impl ToggleApp {
                     self.close_to_tray = ctt;
                 }
 
+                ui.horizontal(|ui| {
+                    ui.label("Theme:");
+                    let current_label = match self.config.theme {
+                        config::ThemeMode::System => "System",
+                        config::ThemeMode::Dark => "Dark",
+                        config::ThemeMode::Light => "Light",
+                    };
+                    egui::ComboBox::from_id_salt("theme_selector")
+                        .selected_text(current_label)
+                        .show_ui(ui, |ui| {
+                            for (mode, label) in [
+                                (config::ThemeMode::System, "System"),
+                                (config::ThemeMode::Dark, "Dark"),
+                                (config::ThemeMode::Light, "Light"),
+                            ] {
+                                if ui
+                                    .selectable_value(&mut self.config.theme, mode, label)
+                                    .clicked()
+                                {
+                                    config::save_config(&self.config);
+                                    Self::apply_theme(ui.ctx(), mode);
+                                }
+                            }
+                        });
+                });
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(4.0);

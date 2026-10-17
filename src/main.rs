@@ -16,7 +16,7 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{ViewportBuilder, Visuals};
+use eframe::egui::ViewportBuilder;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -69,9 +69,8 @@ fn main() {
             egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
             cc.egui_ctx.set_fonts(fonts);
 
-            // Dark theme
-            cc.egui_ctx.set_visuals(Visuals::dark());
-
+            // Apply configured theme
+            app::ToggleApp::apply_theme(&cc.egui_ctx, app_state.theme());
             // Tray thread
             let tray_ctx = cc.egui_ctx.clone();
             thread::spawn(move || {

@@ -3,18 +3,38 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    pub fn to_egui(self) -> egui::ThemePreference {
+        match self {
+            ThemeMode::System => egui::ThemePreference::System,
+            ThemeMode::Dark => egui::ThemePreference::Dark,
+            ThemeMode::Light => egui::ThemePreference::Light,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToggleItem {
     pub name: String,
     pub kind: String,
     pub target: String,
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub items: Vec<ToggleItem>,
     #[serde(default)]
     pub startup_enabled: bool,
+    #[serde(default)]
+    pub theme: ThemeMode,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -42,6 +62,7 @@ fn window_settings_path() -> PathBuf {
 fn default_config() -> AppConfig {
     AppConfig {
         startup_enabled: false,
+        theme: ThemeMode::System,
         items: vec![
             ToggleItem {
                 name: "MySQL".into(),
