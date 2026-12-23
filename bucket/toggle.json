@@ -1,0 +1,27 @@
+{
+  "version": "0.1.5",
+  "description": "Always-on-top native Windows widget for toggling services, processes, and network adapters.",
+  "homepage": "https://github.com/muhadmr/toggle",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/muhadmr/toggle/releases/download/v0.1.5/toggle.exe",
+      "hash": "802f44fa8c242265b28787bc3ae2471ee58708e85b3673f7a0b4772d2b60c310"
+    }
+  },
+  "bin": "toggle.exe",
+  "shortcuts": [
+    [
+      "toggle.exe",
+      "Toggle"
+    ]
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/muhadmr/toggle/releases/download/v$version/toggle.exe"
+      }
+    }
+  }
+}
