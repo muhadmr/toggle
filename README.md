@@ -21,6 +21,25 @@ Always-on-top native Windows widget for toggling services, processes, and networ
 - **Themes** — **System**, **Dark**, and **Light** modes with native dark-mode styling and high-contrast support
 - **Context menu editing** — right-click a row or press `Shift+F10` to **Edit** or **Remove**
 
+## Install
+
+### Winget
+
+```powershell
+winget install muhadmr.Toggle
+```
+
+### Scoop
+
+```powershell
+scoop bucket add toggle https://github.com/muhadmr/toggle
+scoop install toggle/toggle
+```
+
+### Direct download
+
+Download `toggle.exe` from the [GitHub Releases](https://github.com/muhadmr/toggle/releases) page.
+
 ## Build
 
 Requires Rust 1.97+ on Windows.

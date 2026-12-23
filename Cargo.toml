@@ -2,6 +2,9 @@
 name = "toggle"
 version = "0.1.5"
 edition = "2024"
+description = "Always-on-top native Windows widget for toggling services, processes, and network adapters."
+license = "MIT"
+repository = "https://github.com/muhadmr/toggle"
 
 [dependencies]
 dirs = "6.0.0"

@@ -10,11 +10,76 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      sha256: ${{ steps.meta.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: Compute release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          $hash = (Get-FileHash "target/release/toggle.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  toggle.exe" | Set-Content -NoNewline "target/release/toggle.exe.sha256"
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
       - uses: softprops/action-gh-release@v2
         with:
-          files: target/release/toggle.exe
+          files: |
+            target/release/toggle.exe
+            target/release/toggle.exe.sha256
+
+  scoop:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Update Scoop manifest
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          jq \
+            --arg version "$VERSION" \
+            --arg url "https://github.com/${{ github.repository }}/releases/download/v${VERSION}/toggle.exe" \
+            --arg hash "$SHA256" \
+            '.version = $version | .architecture["64bit"].url = $url | .architecture["64bit"].hash = $hash' \
+            bucket/toggle.json > bucket/toggle.json.tmp
+          mv bucket/toggle.json.tmp bucket/toggle.json
+      - name: Commit Scoop manifest
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/toggle.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Update Scoop manifest for v${{ needs.build.outputs.version }}"
+            git push origin HEAD:main
+          fi
+
+  winget:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - name: Check Winget token
+        id: check
+        shell: pwsh
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          $enabled = if ([string]::IsNullOrWhiteSpace($env:WINGET_TOKEN)) { "false" } else { "true" }
+          "enabled=$enabled" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+      - name: Publish to Winget
+        if: steps.check.outputs.enabled == 'true'
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: muhadmr.Toggle
+          version: ${{ needs.build.outputs.version }}
+          installers-regex: '\.exe$'
+          token: ${{ secrets.WINGET_TOKEN }}
